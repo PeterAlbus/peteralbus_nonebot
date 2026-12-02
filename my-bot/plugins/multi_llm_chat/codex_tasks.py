@@ -36,6 +36,8 @@ class CodexTask(StrictModel):
     notification: Literal["pending", "sending", "sent", "uncertain"] = "pending"
     notification_error: str = ""
     message_id: str = ""
+    approvals: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    controls: List[Dict[str, Any]] = Field(default_factory=list)
 
     @property
     def finished(self) -> bool:
@@ -61,6 +63,7 @@ class CodexTasks:
         self.released = set()
         self.reporting: Dict[str, asyncio.Task] = {}
         self.next_notice: Dict[str, float] = {}
+        self.next_approval_notice: Dict[str, float] = {}
         self.worker = None
         self.dispatcher = None
         self.wake = asyncio.Event()
@@ -83,6 +86,7 @@ class CodexTasks:
             if task.notification == "sending":
                 task.notification = "uncertain"
                 task.notification_error = "进程在发送结果期间中断，投递结果未知"
+            self._expire_approvals(task)
             self.tasks[task.task_id] = task
             self.released.add(task.origin_turn_id)
             self.save(task)
@@ -105,6 +109,7 @@ class CodexTasks:
             if task.notification == "sending":
                 task.notification = "uncertain"
                 task.notification_error = "机器人在发送结果期间停止，投递结果未知"
+            self._expire_approvals(task)
             self.save(task)
 
     def submit(
@@ -154,6 +159,101 @@ class CodexTasks:
         self.queue.put_nowait(task_id)
         return {"task_id": task_id, "status": "accepted"}
 
+    @staticmethod
+    def _expire_approvals(task: CodexTask) -> None:
+        for request in task.approvals.values():
+            if request["status"] in {"pending", "responding"}:
+                request["status"] = "expired"
+
+    def active(self, group_id: str, bot_id: str) -> List[Dict[str, Any]]:
+        return [
+            {
+                "task_id": task.task_id,
+                "status": task.status,
+                "ready": bool(task.turn_id),
+                "requester_user_id": task.trigger.user_id,
+                "original_request": task.trigger.content,
+                "instruction": task.instruction,
+                "progress": task.progress[-2:],
+                "controls": task.controls[-3:],
+                "approvals": {
+                    key: value
+                    for key, value in task.approvals.items()
+                    if value["status"] == "pending"
+                },
+            }
+            for task in self.tasks.values()
+            if not task.finished
+            and task.trigger.group_id == group_id
+            and task.bot_id == bot_id
+        ]
+
+    async def control(
+        self,
+        *,
+        task_id: str,
+        action: str,
+        instruction: str,
+        approval_id: str,
+        group_id: str,
+        bot_id: str,
+        sender_user_id: str,
+    ) -> Dict[str, str]:
+        task = self.tasks.get(task_id)
+        if task is None or task.trigger.group_id != group_id or task.bot_id != bot_id:
+            raise ValueError("当前会话中没有该任务")
+        if task.finished:
+            raise ValueError("任务已经结束")
+        approval = None
+        if action in {"approve", "deny"}:
+            approval = task.approvals.get(approval_id)
+            if approval is None or approval["status"] != "pending":
+                raise ValueError("审批请求已失效或已处理")
+        record = {
+            "action": action,
+            "instruction": instruction,
+            "approval_id": approval_id,
+            "sender_user_id": sender_user_id,
+            "created_at": time.time(),
+            "status": "sending",
+        }
+        task.controls.append(record)
+        if approval is not None:
+            approval["status"] = "responding"
+        self.save(task)
+        try:
+            if action == "interrupt" and task.status == "queued":
+                task.status, task.result = "interrupted", "小P已取消尚未执行的任务。"
+                result = {"status": "interrupted"}
+            else:
+                result = await self.runtime.control(
+                    task_id, action, instruction, sender_user_id, approval_id
+                )
+            record["status"] = result["status"]
+            if approval is not None:
+                approval.update(
+                    status=result["status"],
+                    reviewer_user_id=sender_user_id,
+                    reason=instruction,
+                )
+            return result
+        except asyncio.CancelledError:
+            record["status"] = "uncertain"
+            if approval is not None:
+                approval["status"] = "uncertain"
+            raise
+        except Exception as error:
+            record["status"] = "error"
+            record["error"] = str(error)[:1000]
+            if approval is not None:
+                approval["status"] = (
+                    "pending" if isinstance(error, ValueError) else "uncertain"
+                )
+            raise
+        finally:
+            self.save(task)
+            self.wake.set()
+
     def release_turn(self, turn_id: str) -> None:
         if any(t.origin_turn_id == turn_id for t in self.tasks.values()):
             self.released.add(turn_id)
@@ -174,6 +274,9 @@ class CodexTasks:
         while True:
             task_id = await self.queue.get()
             task = self.tasks[task_id]
+            if task.finished:
+                self.queue.task_done()
+                continue
             try:
                 task.status = "running"
                 self.save(task)
@@ -189,6 +292,17 @@ class CodexTasks:
                     task.thread_id, task.turn_id = thread_id, turn_id
                     self.save(task)
 
+                async def approval(key: str, request: Any) -> None:
+                    if request is None:
+                        existing = task.approvals.get(key)
+                        if existing and existing["status"] == "pending":
+                            existing["status"] = "resolved"
+                    else:
+                        task.approvals[key] = {**request, "status": "pending"}
+                        self.next_approval_notice[task_id] = 0
+                    self.save(task)
+                    self.wake.set()
+
                 result = await self.runtime.run(
                     task.task_id,
                     task.instruction,
@@ -197,6 +311,7 @@ class CodexTasks:
                     progress,
                     identity,
                     requester_user_id=task.trigger.user_id or "未知",
+                    on_approval=approval,
                 )
                 task.status = (
                     "completed"
@@ -220,6 +335,7 @@ class CodexTasks:
                     type(error).__name__,
                 )
             finally:
+                self._expire_approvals(task)
                 self.save(task)
                 self.queue.task_done()
                 self.wake.set()
@@ -234,16 +350,25 @@ class CodexTasks:
                     or task.task_id in self.reporting
                 ):
                     continue
-                if task.finished:
-                    if task.notification != "pending":
+                has_approval = not task.finished and any(
+                    r["status"] == "pending" for r in task.approvals.values()
+                )
+                if has_approval:
+                    if now < self.next_approval_notice.get(task.task_id, 0):
                         continue
-                elif task.progress_seq <= task.reported_seq:
-                    continue
-                if now < self.next_notice.get(task.task_id, 0) and not (
-                    task.finished and not task.notification_error
-                ):
-                    continue
-                report = asyncio.create_task(self._report(task))
+                else:
+                    if task.finished:
+                        if task.notification != "pending":
+                            continue
+                    elif task.progress_seq <= task.reported_seq:
+                        continue
+                    if now < self.next_notice.get(task.task_id, 0) and not (
+                        task.finished and not task.notification_error
+                    ):
+                        continue
+                report = asyncio.create_task(
+                    self._report(task, "approval" if has_approval else None)
+                )
                 self.reporting[task.task_id] = report
                 report.add_done_callback(
                     lambda _, key=task.task_id: self.reporting.pop(key, None)
@@ -253,14 +378,16 @@ class CodexTasks:
             except asyncio.TimeoutError:
                 pass
 
-    async def _report(self, task: CodexTask) -> None:
-        kind = "finished" if task.finished else "progress"
+    async def _report(self, task: CodexTask, kind: str = None) -> None:
+        kind = kind or ("finished" if task.finished else "progress")
         snapshot = task.model_copy(deep=True)
+        reported = False
         try:
             message_id = await self.report(snapshot, kind)
+            reported = True
             if kind == "finished":
                 self.record_sent(task.task_id, message_id)
-            else:
+            elif kind == "progress":
                 task.reported_seq = max(task.reported_seq, snapshot.progress_seq)
                 self.save(task)
         except asyncio.CancelledError:
@@ -279,3 +406,14 @@ class CodexTasks:
             )
         finally:
             self.next_notice[task.task_id] = time.monotonic() + self.progress_interval
+            if kind == "approval":
+                new_requests = set(task.approvals) - set(snapshot.approvals)
+                self.next_approval_notice[task.task_id] = (
+                    0
+                    if new_requests
+                    else (
+                        float("inf")
+                        if reported
+                        else time.monotonic() + self.progress_interval
+                    )
+                )

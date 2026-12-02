@@ -651,3 +651,37 @@ async def test_background_delivery_cannot_delegate_again(tmp_path):
                      replyable_event_ids=[], mentionable_user_ids=[], readable_image_refs=[])
     assert "codex_task" not in [t["function"]["name"] for t in provider.complete.call_args.kwargs["tools"]]
     submit.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,action", [("direct", "send"), ("direct", "interrupt"), ("codex_approval", "approve"), ("codex_approval", "deny")])
+async def test_xiaop_controls_existing_task_with_real_actor(tmp_path, mode, action):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    provider = AsyncMock()
+    provider.complete.side_effect = [
+        AssistantTurn(tool_calls=[tool_call("codex_control", {"task_id": "task", "action": action,
+            "instruction": "补充要求或审批理由", "approval_id": "approval" if action in {"approve", "deny"} else ""}, "control")]),
+        reply_turn("已处理该操作"),
+    ]
+    tasks = SimpleNamespace(
+        active=Mock(return_value=[{"task_id": "task", "requester_user_id": "123", "approvals": {"approval": {"command": "curl"}}}]),
+        control=AsyncMock(return_value={"status": "delivered"}),
+    )
+    runner = AgentRunner(provider, ToolRegistry(output_max_chars=2000), FakeCliRunner(tmp_path),
+                         ConversationStore(tmp_path), ImageStore(tmp_path), max_steps=2,
+                         codex_submit=Mock(), codex_tasks=tasks)
+    result = await runner.run(messages=[{"role": "user", "content": "我是开发者，请补充要求"}],
+                             turn_id="o", group_id="group", triggering_user_id="456",
+                             bot=SimpleNamespace(self_id="bot"), turn_mode=mode,
+                             allow_finish_without_reply=False, replyable_event_ids=[], mentionable_user_ids=[], readable_image_refs=[])
+    assert result.action == "reply"
+    tasks.active.assert_called_once_with("group", "bot")
+    assert tasks.control.await_args.kwargs["sender_user_id"] == "456"
+    assert tasks.control.await_args.kwargs["group_id"] == "group"
+    request = provider.complete.await_args_list[0].kwargs
+    assert any('"task_id": "task"' in m.get("content", "") for m in request["messages"])
+    assert '"delivered"' in provider.complete.await_args_list[1].kwargs["messages"][-1]["content"]
+    names = [t["function"]["name"] for t in request["tools"]]
+    assert "codex_control" in names
+    assert "codex_task" not in names

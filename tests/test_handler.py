@@ -592,3 +592,35 @@ async def test_codex_notification_uses_xiaop_and_discards_finished_progress(monk
     else:
         assert send.await_args.kwargs["completed_task_id"] == "task"
         assert send.await_args.args[2].message.extract_plain_text() == "小P整理后的结果"
+
+
+@pytest.mark.asyncio
+async def test_client_approval_triggers_xiaop_review_without_forcing_chat_message(monkeypatch):
+    from unittest.mock import AsyncMock
+    from multi_llm_chat.codex_tasks import CodexTask
+    nonebot.init()
+    handler = importlib.import_module("multi_llm_chat.handler")
+    trigger = ChatEvent(event_id="e", group_id="100", role="user", source="qq", user_id="200",
+                        content="调查", sent_at=datetime.now(timezone.utc))
+    task = CodexTask(task_id="task", origin_turn_id="o", bot_id="bot", trigger=trigger,
+                     instruction="调查", context={}, status="running",
+                     approvals={"a": {"status": "pending", "params": {"command": "curl"}}})
+    monkeypatch.setattr(handler, "codex_tasks", SimpleNamespace(tasks={"task": task}))
+    monkeypatch.setattr(handler, "config", SimpleNamespace(llm_chat_whitelist=["100"]))
+    monkeypatch.setattr(handler, "_get_connected_bot", lambda _: SimpleNamespace(self_id="bot"))
+    monkeypatch.setattr(handler.conversation_store, "get", AsyncMock(return_value=ConversationState(group_id="100")))
+    monkeypatch.setattr(handler.context_builder, "build", AsyncMock(return_value=ContextBuildResult(messages=[], readable_image_refs=())))
+    monkeypatch.setattr(handler.roster_service, "get_roster", AsyncMock(return_value=SimpleNamespace(members={})))
+    runner = AsyncMock(return_value=AgentRunResult(action="skip", message=Message(), tool_steps=1, skip_reason="已批准，无须通知"))
+    monkeypatch.setattr(handler.agent_runner, "run", runner)
+    send = AsyncMock()
+    monkeypatch.setattr(handler, "_send_agent_reply", send)
+    await handler._report_codex_task(task.model_copy(deep=True), "approval")
+    assert runner.await_args.kwargs["turn_mode"] == "codex_approval"
+    assert runner.await_args.kwargs["allow_finish_without_reply"] is True
+    assert "curl" in runner.await_args.kwargs["messages"][-1]["content"]
+    send.assert_not_called()
+    task.approvals["a"]["status"] = "resolved"
+    runner.reset_mock()
+    await handler._report_codex_task(task, "approval")
+    runner.assert_not_called()

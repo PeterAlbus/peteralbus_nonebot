@@ -89,7 +89,9 @@ for line in sys.stdin:
     params = json.loads((tmp_path / "params.json").read_text())
     assert f'取得："{user_id}"' in params["developerInstructions"]
     assert "独立判断危险性" in params["developerInstructions"]
-    assert params["approvalPolicy"] == "never"
+    assert params["approvalPolicy"] == "on-request"
+    assert params["approvalsReviewer"] == "auto_review"
+    assert params["config"]["sandbox_workspace_write.network_access"] is False
 
 
 @pytest.mark.asyncio
@@ -98,7 +100,7 @@ async def test_async_submission_snapshot_release_and_completion(tmp_path):
     entered = asyncio.Event()
     reports = []
 
-    async def run(*args, requester_user_id):
+    async def run(*args, requester_user_id, on_approval):
         assert requester_user_id == "123"
         entered.set()
         await args[4]("阶段一")
