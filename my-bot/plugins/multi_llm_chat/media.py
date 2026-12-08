@@ -5,15 +5,18 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from .models import ChatEvent, ImageResource
 
 MAX_IMAGE_BYTES = 10_000_000
 DOWNLOAD_TIMEOUT_SECONDS = 30
+DOWNLOAD_ATTEMPTS = 2
+DOWNLOAD_RETRY_DELAY_SECONDS = 0.25
 CHUNK_SIZE = 64 * 1024
+QQ_IMAGE_CDN_HOST = "multimedia.nt.qq.com.cn"
 
 IMAGE_EXTENSIONS = {
     "image/jpeg": ".jpg",
@@ -25,7 +28,9 @@ IMAGE_EXTENSIONS = {
 
 
 class ImageDownloadError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class ImageStore:
@@ -44,12 +49,22 @@ class ImageStore:
         if parsed.scheme != "https" or not parsed.hostname:
             raise ImageDownloadError("图片 URL 必须是有效的 HTTPS 地址")
 
-        try:
-            data = await asyncio.to_thread(_download_image, url)
-        except ImageDownloadError:
-            raise
-        except (OSError, TimeoutError, URLError) as error:
-            raise ImageDownloadError("下载图片失败") from error
+        for attempt in range(DOWNLOAD_ATTEMPTS):
+            try:
+                data = await asyncio.to_thread(
+                    _download_image,
+                    url,
+                    qq_direct=attempt == 0 and parsed.hostname == QQ_IMAGE_CDN_HOST,
+                )
+                break
+            except ImageDownloadError:
+                raise
+            except HTTPError as error:
+                raise ImageDownloadError("下载图片失败", status_code=error.code) from error
+            except (OSError, TimeoutError, URLError) as error:
+                if attempt + 1 == DOWNLOAD_ATTEMPTS:
+                    raise ImageDownloadError("下载图片失败") from error
+                await asyncio.sleep(DOWNLOAD_RETRY_DELAY_SECONDS)
 
         return await self.store_bytes(
             data,
@@ -239,9 +254,19 @@ def _atomic_write(path: Path, data: bytes) -> None:
             temporary_path.unlink()
 
 
-def _download_image(url: str) -> bytes:
+class _DirectQQImageProxyHandler(ProxyHandler):
+    def proxy_open(self, req: Request, proxy: str, scheme: str) -> Any:
+        # Keep proxy handling for requests redirected to different hosts.
+        target = urlsplit(req.full_url)
+        if target.scheme == "https" and target.hostname == QQ_IMAGE_CDN_HOST:
+            return None
+        return super().proxy_open(req, proxy, scheme)
+
+
+def _download_image(url: str, *, qq_direct: bool = False) -> bytes:
     request = Request(url, headers={"User-Agent": "peteralbus-nonebot/1.0"})
-    with urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
+    open_url = build_opener(_DirectQQImageProxyHandler()).open if qq_direct else urlopen
+    with open_url(request, timeout=DOWNLOAD_TIMEOUT_SECONDS / DOWNLOAD_ATTEMPTS) as response:
         final_url = str(response.geturl())
         if urlsplit(final_url).scheme != "https":
             raise ImageDownloadError("图片下载重定向到非 HTTPS 地址")

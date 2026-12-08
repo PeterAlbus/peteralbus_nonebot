@@ -22,7 +22,10 @@
       "disabled_source_ids": [
         "league_cn",
         "league_esports_cn",
+        "valorant_cn",
+        "valorant_riot",
         "valorant_esports_cn",
+        "wow_cn",
         "endfield"
       ]
     }

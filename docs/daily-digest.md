@@ -15,6 +15,8 @@ NoneBot 从 `.env` 中 `LLM_CHAT_DAILY_DIGEST_CONFIG_FILE` 指定的文件读取
 
 未启用的来源不会发出采集请求，采集结果还会再次按群的来源清单过滤后才进入模型。定时日报、手动预览和补发共用同一份群配置。发送时间、条数和字符限制仍由顶层配置统一控制；天气使用该群的城市及经纬度。
 
+启用 `open_meteo` 即启用整条天气采集链路。Open-Meteo 遇到临时错误会重试一次。上海群在主来源仍失败时，依次直连中国天气网、中央气象台的上海预报页。备用预报只展示该来源提供的当日字段，并标出来源。
+
 ## 当前两群配置
 
 ```json
@@ -35,7 +37,10 @@ NoneBot 从 `.env` 中 `LLM_CHAT_DAILY_DIGEST_CONFIG_FILE` 指定的文件读取
       "disabled_source_ids": [
         "league_cn",
         "league_esports_cn",
+        "valorant_cn",
+        "valorant_riot",
         "valorant_esports_cn",
+        "wow_cn",
         "endfield"
       ]
     }
@@ -43,7 +48,7 @@ NoneBot 从 `.env` 中 `LLM_CHAT_DAILY_DIGEST_CONFIG_FILE` 指定的文件读取
 }
 ```
 
-第一个群保留全部来源。第二个群仅排除上述四个来源，无畏契约新闻、星铁、绝区零、魔兽世界等继续采集。两个群均使用默认上海经纬度与默认条数限制。
+第一个群保留全部来源。第二个群的游戏分类只保留星铁和绝区零，单机游戏和其他分类仍照常采集。两个群均使用默认上海经纬度与默认条数限制。
 
 如只需要 AI 和天气，可在某个群内设置：
 
@@ -58,7 +63,7 @@ NoneBot 从 `.env` 中 `LLM_CHAT_DAILY_DIGEST_CONFIG_FILE` 指定的文件读取
 
 | 分类 | source_id | 来源 |
 | --- | --- | --- |
-| 天气 | `open_meteo` | Open-Meteo，按群经纬度查询 |
+| 天气 | `open_meteo` | Open-Meteo 按群经纬度查询，上海预报可用中国天气网和中央气象台兜底 |
 | 动画 | `anilist_schedule` | AniList 当日放送 |
 | 游戏新闻 | `league_cn` | 英雄联盟国服官方 |
 | 游戏新闻 | `valorant_cn` | 无畏契约国服 |

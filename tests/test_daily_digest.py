@@ -12,6 +12,7 @@ import aiohttp
 import pytest
 from multi_llm_chat.daily_digest import (
     DailyDigestConfig,
+    DailyDigestGroup,
     DailyDigestLimits,
     DailyDigestService,
     DigestItem,
@@ -34,6 +35,27 @@ from pydantic import ValidationError
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 NOW = datetime(2026, 8, 25, 10, 0, tzinfo=SHANGHAI)
+CHINA_WEATHER_PAGE = """
+<input id="fc_24h_internal_update_time" value="2026082508">
+<div id="7d"><ul><li class="sky">
+  <h1>25日（今天）</h1><p class="wea">阵雨转多云</p>
+  <p class="tem"><span>25</span>/<i>18℃</i></p>
+</li></ul></div>
+""".encode()
+NMC_WEATHER_PAGE = """
+<div id="day7">
+  <div class="weatherWrap">
+    <div class="date">08/25 <br>周二</div>
+    <div class="desc">&nbsp;</div><div class="tmp">&nbsp;</div>
+    <div class="tmp tmp_lte_20">18℃</div><div class="desc">多云</div>
+  </div>
+  <div class="weatherWrap">
+    <div class="date">08/26 <br>周三</div>
+    <div class="desc">小雨</div><div class="tmp">27℃</div>
+    <div class="tmp">15℃</div><div class="desc">阴</div>
+  </div>
+</div>
+""".encode()
 
 
 def test_model_selection_ignores_metadata_without_weakening_business_fields():
@@ -69,7 +91,8 @@ async def test_weather_retries_once_after_transient_error(monkeypatch, error):
     monkeypatch.setattr("multi_llm_chat.daily_digest.collect_weather", collect)
     monkeypatch.setattr("multi_llm_chat.daily_digest.asyncio.sleep", sleep)
     service = DailyDigestService(None, DailyDigestConfig(groups=[]), Mock())
-    assert await service._collect_weather_safely(None, None) is report
+    group = DailyDigestGroup(group_id="123")
+    assert await service._collect_weather_safely(None, group, NOW.date()) is report
     assert collect.await_count == 2
     sleep.assert_awaited_once_with(1)
 
@@ -86,9 +109,39 @@ async def test_weather_retry_limit_and_permanent_failures(monkeypatch, error, co
     monkeypatch.setattr("multi_llm_chat.daily_digest.collect_weather", collect)
     monkeypatch.setattr("multi_llm_chat.daily_digest.asyncio.sleep", sleep)
     service = DailyDigestService(None, DailyDigestConfig(groups=[]), Mock())
-    assert await service._collect_weather_safely(None, None) is None
+    group = DailyDigestGroup(group_id="123", city="北京")
+    assert await service._collect_weather_safely(None, group, NOW.date()) is None
     assert collect.await_count == count
     assert sleep.await_count == count - 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_page,source_id,expected_text,expected_requests",
+    [
+        (CHINA_WEATHER_PAGE, "china_weather", "阵雨转多云，18～25℃。（中国天气网）", 1),
+        (CHINA_WEATHER_PAGE.replace(b"20260825", b"20260824"),
+         "nmc_weather", "多云，最低 18℃。（中央气象台）", 2),
+    ],
+)
+async def test_shanghai_weather_falls_back_to_valid_same_day_forecast(
+    monkeypatch, first_page, source_id, expected_text, expected_requests
+):
+    primary = AsyncMock(side_effect=asyncio.TimeoutError())
+    fallback = AsyncMock(side_effect=[first_page, NMC_WEATHER_PAGE])
+    monkeypatch.setattr("multi_llm_chat.daily_digest.collect_weather", primary)
+    monkeypatch.setattr("multi_llm_chat.daily_digest._fetch_bytes", fallback)
+    monkeypatch.setattr("multi_llm_chat.daily_digest.asyncio.sleep", AsyncMock())
+    config = DailyDigestConfig()
+    service = DailyDigestService(None, config, Mock())
+    group = DailyDigestGroup(group_id="123")
+
+    report = await service._collect_weather_safely(None, group, NOW.date())
+
+    assert report.source_id == source_id
+    assert primary.await_count == 2
+    assert fallback.await_count == expected_requests
+    assert expected_text in render_digest(report, [], [], config.limits)
 
 
 def make_item(

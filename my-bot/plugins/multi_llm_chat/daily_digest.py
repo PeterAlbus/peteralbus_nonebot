@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from datetime import timezone as datetime_timezone
 from html import unescape
 from pathlib import Path
@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 import aiohttp
 import feedparser
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CATEGORY_LABELS = {
@@ -288,12 +288,12 @@ class WeatherReport:
     source_name: str
     city: str
     condition: str
-    temperature_min: float
-    temperature_max: float
-    apparent_temperature_min: float
-    apparent_temperature_max: float
-    precipitation_probability: int
-    wind_speed_max: float
+    temperature_min: float | None
+    temperature_max: float | None
+    apparent_temperature_min: float | None = None
+    apparent_temperature_max: float | None = None
+    precipitation_probability: int | None = None
+    wind_speed_max: float | None = None
 
 
 @dataclass
@@ -508,7 +508,9 @@ class DailyDigestService:
             headers=headers,
         ) as session:
             weather_task = (
-                asyncio.create_task(self._collect_weather_safely(session, group))
+                asyncio.create_task(
+                    self._collect_weather_safely(session, group, current.date())
+                )
                 if "open_meteo" in enabled_sources
                 else None
             )
@@ -563,6 +565,7 @@ class DailyDigestService:
         self,
         session: aiohttp.ClientSession,
         group: DailyDigestGroup,
+        forecast_date: date,
     ) -> WeatherReport | None:
         for attempt in range(2):
             try:
@@ -577,8 +580,24 @@ class DailyDigestService:
                     and (error.status in {408, 429} or 500 <= error.status < 600)
                 )
                 if attempt == 1 or not retryable:
-                    return None
+                    break
                 await asyncio.sleep(1)
+
+        # The fallback pages are city forecasts for Shanghai, with no coordinate lookup.
+        if group.city.strip() in {"上海", "上海市"}:
+            for source_id, source_name, url, parser in SHANGHAI_WEATHER_FALLBACKS:
+                try:
+                    body = await _fetch_bytes(session, url)
+                    report = parser(body, group.city, forecast_date)
+                except Exception as error:  # noqa: BLE001 - try the next weather source
+                    self._log_source_error(source_id, source_name, error)
+                    continue
+                self._logger.info(
+                    "日报天气启用兜底来源: group_id={}, source_id={}",
+                    group.group_id,
+                    source_id,
+                )
+                return report
         return None
 
     async def _collect_feed_safely(
@@ -802,6 +821,73 @@ async def collect_weather(
         precipitation_probability=int(_first(daily, "precipitation_probability_max")),
         wind_speed_max=float(_first(daily, "wind_speed_10m_max")),
     )
+
+
+def _forecast_temperature(text: str) -> float | None:
+    match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*℃?", text.strip())
+    return float(match[1]) if match else None
+
+
+def _forecast_text(node: Tag | None) -> str:
+    return node.get_text(" ", strip=True) if node is not None else ""
+
+
+def parse_china_weather(body: bytes, city: str, forecast_date: date) -> WeatherReport:
+    soup = BeautifulSoup(body, "html.parser")
+    updated = soup.select_one("#fc_24h_internal_update_time")
+    if updated is None or not str(updated.get("value", "")).startswith(
+        forecast_date.strftime("%Y%m%d")
+    ):
+        raise ValueError("中国天气网页面没有当天预报")
+    for card in soup.select('[id="7d"] li.sky'):
+        label = _forecast_text(card.select_one("h1"))
+        if not re.fullmatch(rf"0?{forecast_date.day}日\s*[（(]今天[）)]", label):
+            continue
+        condition = _forecast_text(card.select_one(".wea"))
+        high = _forecast_temperature(_forecast_text(card.select_one(".tem span")))
+        low = _forecast_temperature(_forecast_text(card.select_one(".tem i")))
+        if condition and (low is not None or high is not None):
+            return WeatherReport("china_weather", "中国天气网", city, condition, low, high)
+    raise ValueError("中国天气网当天预报缺少天气或气温")
+
+
+def parse_nmc_weather(body: bytes, city: str, forecast_date: date) -> WeatherReport:
+    soup = BeautifulSoup(body, "html.parser")
+    for card in soup.select("#day7 .weatherWrap"):
+        label = _forecast_text(card.select_one(".date"))
+        match = re.match(r"(\d{1,2})/(\d{1,2})(?:\s|$)", label)
+        if not match or (int(match[1]), int(match[2])) != (
+            forecast_date.month, forecast_date.day
+        ):
+            continue
+        temps = card.select(".tmp")
+        if len(temps) != 2:
+            break
+        high, low = (_forecast_temperature(_forecast_text(node)) for node in temps)
+        descriptions = dict.fromkeys(
+            text for node in card.select(".desc") if (text := _forecast_text(node))
+        )
+        if descriptions and (low is not None or high is not None):
+            return WeatherReport(
+                "nmc_weather", "中央气象台", city, "转".join(descriptions), low, high
+            )
+    raise ValueError("中央气象台当天预报缺少天气或气温")
+
+
+SHANGHAI_WEATHER_FALLBACKS = (
+    (
+        "china_weather",
+        "中国天气网",
+        "https://www.weather.com.cn/weather/101020100.shtml",
+        parse_china_weather,
+    ),
+    (
+        "nmc_weather",
+        "中央气象台",
+        "https://www.nmc.cn/publish/forecast/ASH/shanghai.html",
+        parse_nmc_weather,
+    ),
+)
 
 
 async def collect_anilist_schedule(
@@ -1274,23 +1360,39 @@ def _render_digest_once(
 
 
 def _weather_text(weather: WeatherReport) -> str:
-    text = (
-        f"{weather.condition}，{weather.temperature_min:g}～"
-        f"{weather.temperature_max:g}℃，体感 "
-        f"{weather.apparent_temperature_min:g}～"
-        f"{weather.apparent_temperature_max:g}℃，最高降雨概率 "
-        f"{weather.precipitation_probability}%。"
-    )
+    parts = [weather.condition]
+    low, high = weather.temperature_min, weather.temperature_max
+    if low is not None and high is not None:
+        parts.append(f"{low:g}～{high:g}℃")
+    elif low is not None:
+        parts.append(f"最低 {low:g}℃")
+    elif high is not None:
+        parts.append(f"最高 {high:g}℃")
+    apparent_low = weather.apparent_temperature_min
+    apparent_high = weather.apparent_temperature_max
+    if apparent_low is not None and apparent_high is not None:
+        parts.append(f"体感 {apparent_low:g}～{apparent_high:g}℃")
+    rain = weather.precipitation_probability
+    if rain is not None:
+        parts.append(f"最高降雨概率 {rain}%")
+    text = "，".join(parts) + "。"
+
     advice = []
-    if weather.precipitation_probability >= 40:
+    if rain is not None and rain >= 40:
         advice.append("通勤记得带伞")
-    if weather.temperature_max >= 32 or weather.apparent_temperature_max >= 35:
+    if (high is not None and high >= 32) or (
+        apparent_high is not None and apparent_high >= 35
+    ):
         advice.append("注意防晒补水")
-    if weather.temperature_max - weather.temperature_min >= 8:
+    if low is not None and high is not None and high - low >= 8:
         advice.append("早晚温差较大")
-    if weather.wind_speed_max >= 30:
+    if weather.wind_speed_max is not None and weather.wind_speed_max >= 30:
         advice.append("骑行注意大风")
-    return text + ("；".join(advice) + "。" if advice else "")
+    if advice:
+        text += "；".join(advice) + "。"
+    if weather.source_id != "open_meteo":
+        text += f"（{weather.source_name}）"
+    return text
 
 
 async def _fetch_bytes(session: aiohttp.ClientSession, url: str) -> bytes:

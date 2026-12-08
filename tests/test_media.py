@@ -1,6 +1,10 @@
 from datetime import datetime, timezone
+from unittest.mock import Mock
+from urllib.error import HTTPError, URLError
+from urllib.request import ProxyHandler, Request
 
 import pytest
+from multi_llm_chat import media
 from multi_llm_chat.media import MAX_IMAGE_BYTES, ImageDownloadError, ImageStore
 from multi_llm_chat.models import ChatEvent
 
@@ -100,3 +104,59 @@ async def test_compressed_image_is_deleted_without_affecting_other_event(
     assert await store.delete_compressed_images([compressed], [retained]) == 1
     assert not compressed_path.exists()
     assert retained_path.is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host,expected_routes",
+    [("example.com", [False, False]), ("multimedia.nt.qq.com.cn", [True, False])],
+)
+async def test_transient_download_error_retries_once(
+    monkeypatch, tmp_path, host, expected_routes
+):
+    calls = []
+
+    def fake_download(url, *, qq_direct):
+        calls.append(qq_direct)
+        if len(calls) == 1:
+            raise URLError(TimeoutError("timed out"))
+        return PNG_DATA
+
+    monkeypatch.setattr(media, "_download_image", fake_download)
+    store = ImageStore(tmp_path)
+    image = await store.download(f"https://{host}/image", "[图片]", 0, "event")
+
+    assert calls == expected_routes
+    assert image.mime_type == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_http_error_keeps_status_without_retry(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_download(url, *, qq_direct):
+        calls.append(url)
+        raise HTTPError(url, 400, "expired", {}, None)
+
+    monkeypatch.setattr(media, "_download_image", fake_download)
+    store = ImageStore(tmp_path)
+
+    with pytest.raises(ImageDownloadError) as exc_info:
+        await store.download("https://example.com/image", "[图片]", 0, "event")
+    assert exc_info.value.status_code == 400
+    assert isinstance(exc_info.value.__cause__, HTTPError)
+    assert len(calls) == 1
+
+
+def test_qq_direct_opener_uses_proxy_if_redirected_to_another_host(monkeypatch):
+    proxy_open = Mock()
+    monkeypatch.setattr(ProxyHandler, "proxy_open", proxy_open)
+    proxy = "http://127.0.0.1:7892"
+    handler = media._DirectQQImageProxyHandler({"https": proxy})
+
+    assert handler.https_open(Request("https://multimedia.nt.qq.com.cn/image")) is None
+    proxy_open.assert_not_called()
+
+    redirect = Request("https://other.example/image")
+    assert handler.https_open(redirect) is proxy_open.return_value
+    proxy_open.assert_called_once_with(redirect, proxy, "https")

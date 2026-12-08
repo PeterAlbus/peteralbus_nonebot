@@ -110,6 +110,66 @@ async def test_incoming_image_is_downloaded_independently_of_model_setting(
     ]
 
 
+@pytest.mark.asyncio
+async def test_expired_image_url_is_refreshed_once(monkeypatch) -> None:
+    nonebot.init()
+    handler = importlib.import_module("multi_llm_chat.handler")
+    old_url = "https://multimedia.nt.qq.com.cn/download?rkey=expired"
+    new_url = "https://multimedia.nt.qq.com.cn/download?rkey=fresh"
+    calls = []
+    message = Message([MessageSegment("image", {"url": old_url, "file": "image"})])
+
+    async def fake_download(url, placeholder, content_offset, media_namespace):
+        calls.append(url)
+        if url == old_url:
+            raise handler.ImageDownloadError("下载图片失败", status_code=400)
+        return ImageResource(
+            media_key="ab/" + "a" * 64 + ".png",
+            mime_type="image/png",
+            size=16,
+            sha256="a" * 64,
+            content_offset=content_offset,
+            placeholder=placeholder,
+        )
+
+    class FakeBot:
+        async def get_msg(self, message_id):
+            assert message_id == 123
+            return {"message": [{"type": "image", "data": {"url": new_url}}]}
+
+    monkeypatch.setattr(handler.image_store, "download", fake_download)
+    monkeypatch.setattr(handler, "_get_connected_bot", lambda self_id: FakeBot())
+
+    content, images = await handler.ingest_message_content(
+        message, "onebot:100:123", message_id=123, self_id=456
+    )
+
+    assert content == "[图片]"
+    assert len(images) == 1
+    assert calls == [old_url, new_url]
+
+
+def test_image_failure_log_never_contains_signed_url(monkeypatch) -> None:
+    nonebot.init()
+    handler = importlib.import_module("multi_llm_chat.handler")
+    messages = []
+
+    class FakeLogger:
+        def warning(self, template, *args):
+            messages.append(template.format(*args))
+
+    monkeypatch.setattr(handler, "logger", FakeLogger())
+    handler._log_image_download_failure(
+        "https://multimedia.nt.qq.com.cn/download?fileid=123&rkey=secret-signature",
+        handler.ImageDownloadError("下载图片失败", status_code=400),
+        handler.time.monotonic(),
+    )
+
+    assert "secret-signature" not in messages[0]
+    assert "fileid=123" not in messages[0]
+    assert "http_status=400" in messages[0]
+
+
 def test_at_bot_between_image_and_text_is_an_immediate_message() -> None:
     nonebot.init()
     handler = importlib.import_module("multi_llm_chat.handler")

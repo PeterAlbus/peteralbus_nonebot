@@ -1,8 +1,12 @@
 import asyncio
 import json
+import re
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, cast
+from urllib.error import URLError
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -293,7 +297,9 @@ async def _ingest_event(event: GroupMessageEvent, message: Message) -> ChatEvent
     user_id = str(event.user_id)
     event_id = _event_id(event)
     async with _group_lock(group_id):
-        content, images = await ingest_message_content(message, event_id)
+        content, images = await ingest_message_content(
+            message, event_id, message_id=event.message_id, self_id=event.self_id
+        )
         reply_to_message_id = _reply_to_message_id(event)
         reply_to_event_id = None
         if reply_to_message_id is not None:
@@ -656,15 +662,20 @@ def render_message_content(message: Message) -> str:
 async def ingest_message_content(
     message: Message,
     media_namespace: str,
+    *,
+    message_id: Optional[int] = None,
+    self_id: Optional[int] = None,
 ) -> Tuple[str, List[ImageResource]]:
     parts: List[str] = []
     images: List[ImageResource] = []
     raw_length = 0
+    image_index = 0
     for segment in message:
         rendered = _render_segment(segment)
         if segment.type == "image":
             url = str(segment.data.get("url", "") or "").strip()
             if url:
+                started = time.monotonic()
                 try:
                     images.append(
                         await image_store.download(
@@ -675,16 +686,31 @@ async def ingest_message_content(
                         )
                     )
                 except ImageDownloadError as error:
-                    logger.warning(
-                        "接收图片失败: file={}, error_type={}",
-                        str(segment.data.get("file", "") or ""),
-                        type(error).__name__,
-                    )
+                    _log_image_download_failure(url, error, started)
+                    if error.status_code in (400, 403) and message_id and self_id:
+                        refreshed_url = await _refresh_image_url(
+                            self_id, message_id, image_index
+                        )
+                        if refreshed_url and refreshed_url != url:
+                            started = time.monotonic()
+                            try:
+                                images.append(
+                                    await image_store.download(
+                                        refreshed_url,
+                                        placeholder=rendered,
+                                        content_offset=raw_length,
+                                        media_namespace=media_namespace,
+                                    )
+                                )
+                            except ImageDownloadError as retry_error:
+                                _log_image_download_failure(
+                                    refreshed_url, retry_error, started
+                                )
             else:
                 logger.warning(
-                    "接收图片缺少下载地址: file={}",
-                    str(segment.data.get("file", "") or ""),
+                    "接收图片缺少下载地址: image_index={}", image_index
                 )
+            image_index += 1
         parts.append(rendered)
         raw_length += len(rendered)
     raw_content = "".join(parts)
@@ -697,6 +723,57 @@ async def ingest_message_content(
         for image in images
     ]
     return content, adjusted_images
+
+
+def _log_image_download_failure(
+    url: str, error: ImageDownloadError, started: float
+) -> None:
+    parsed = urlsplit(url)
+    hostname = parsed.hostname or ""
+    host = hostname if re.fullmatch(r"[A-Za-z0-9.-]{1,253}", hostname) else "invalid"
+    query_keys = sorted({
+        key for key, _ in parse_qsl(parsed.query, keep_blank_values=True)
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", key)
+    })[:20]
+    causes = []
+    errno = None
+    current: Optional[BaseException] = error
+    while current is not None and len(causes) < 5:
+        causes.append(type(current).__name__)
+        if isinstance(current, OSError) and current.errno is not None:
+            errno = current.errno
+        current = current.__cause__
+    reason = error.__cause__.reason if isinstance(error.__cause__, URLError) else None
+    if isinstance(reason, BaseException) and type(reason).__name__ not in causes:
+        causes.append(type(reason).__name__)
+        if isinstance(reason, OSError) and reason.errno is not None:
+            errno = reason.errno
+    logger.warning(
+        "接收图片失败: host={}, query_keys={}, elapsed_ms={}, http_status={}, "
+        "cause_chain={}, errno={}",
+        host, query_keys, round((time.monotonic() - started) * 1000),
+        error.status_code, causes, errno,
+    )
+
+
+async def _refresh_image_url(
+    self_id: int, message_id: int, image_index: int
+) -> Optional[str]:
+    try:
+        result = await _get_connected_bot(self_id).get_msg(message_id=message_id)
+        segments = result.get("message", []) if isinstance(result, dict) else []
+        images = [
+            segment for segment in segments
+            if (segment.get("type") if isinstance(segment, dict) else getattr(segment, "type", None)) == "image"
+        ]
+        if image_index >= len(images):
+            return None
+        segment = images[image_index]
+        data = segment.get("data", {}) if isinstance(segment, dict) else segment.data
+        return str(data.get("url", "") or "").strip() or None
+    except Exception as error:
+        logger.warning("重新获取图片地址失败: error_type={}", type(error).__name__)
+        return None
 
 
 def _render_segment(segment: Any) -> str:

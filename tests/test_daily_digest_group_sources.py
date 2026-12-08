@@ -10,7 +10,15 @@ from multi_llm_chat.models import AssistantTurn
 from pydantic import ValidationError
 
 NOW = datetime(2026, 11, 20, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
-DISABLED = {"league_cn", "league_esports_cn", "valorant_esports_cn", "endfield"}
+DISABLED = {
+    "league_cn",
+    "league_esports_cn",
+    "valorant_cn",
+    "valorant_riot",
+    "valorant_esports_cn",
+    "wow_cn",
+    "endfield",
+}
 
 
 def test_old_group_configuration_keeps_all_sources():
@@ -42,7 +50,7 @@ def test_duplicate_group_ids_are_rejected():
         digest.DailyDigestConfig(groups=[{"group_id": "123"}, {"group_id": "123"}])
 
 
-def test_repository_configuration_enables_new_group_with_only_four_sources_off():
+def test_repository_configuration_keeps_only_star_rail_and_zenless_in_game_category():
     path = (
         Path(__file__).resolve().parents[1]
         / "my-bot/plugins/multi_llm_chat/daily_digest_config.json"
@@ -54,8 +62,10 @@ def test_repository_configuration_enables_new_group_with_only_four_sources_off()
     assert group.enabled
     assert group.enabled_source_ids() == set(digest.SOURCE_NAMES) - DISABLED
     assert {
-        "valorant_cn",
-        "valorant_riot",
+        "star_rail",
+        "zenless_zone_zero",
+        "pc_gamer",
+        "gematsu",
         "open_meteo",
         "anilist_schedule",
     } <= group.enabled_source_ids()
@@ -88,7 +98,7 @@ def collection(monkeypatch):
             [item(source.source_id, getattr(source, "category", "game"))],
         )
 
-    async def weather(session, group):
+    async def weather(session, group, forecast_date):
         called.append("open_meteo")
         return digest.WeatherReport(
             source_id="open_meteo",
